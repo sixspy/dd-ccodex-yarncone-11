@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -14,7 +13,8 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     username TEXT UNIQUE NOT NULL,
     password TEXT NOT NULL,
-    display_name TEXT NOT NULL
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'operator'
 );
 
 CREATE TABLE IF NOT EXISTS yarn_lots (
@@ -74,15 +74,51 @@ CREATE TABLE IF NOT EXISTS outbound_slips (
     dye_stamp_ok INTEGER NOT NULL DEFAULT 0,
     cone_stamp_ok INTEGER NOT NULL DEFAULT 0,
     signed_at TEXT,
-    released INTEGER NOT NULL DEFAULT 0
+    released INTEGER NOT NULL DEFAULT 0,
+    paper_ejected INTEGER NOT NULL DEFAULT 0,
+    ejected_at TEXT,
+    receipt_id TEXT,
+    twist_source TEXT
+);
+
+-- 打印机吐纸回执：已印标记的唯一合法来源；receipt_id 全局唯一，
+-- 一张回执只能绑定一张签，禁止跨批借用/重放。
+CREATE TABLE IF NOT EXISTS print_receipts (
+    id INTEGER PRIMARY KEY,
+    receipt_id TEXT UNIQUE NOT NULL,
+    slip_code TEXT NOT NULL,
+    lot_id INTEGER NOT NULL,
+    twist_value REAL NOT NULL,
+    actor TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'operator',
+    created_at TEXT NOT NULL
 );
 '''
 
+# 依赖 outbound_slips.receipt_id 列的索引：必须在列迁移之后创建，
+# 否则对修复前的旧库（表已存在但缺新列）executescript 会报 no such column。
+_RECEIPT_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_slips_receipt "
+    "ON outbound_slips(receipt_id) WHERE receipt_id IS NOT NULL"
+)
+
+# 旧库（修复前已存在的 yarncone.db / _test.db）需要幂等补列。
+_COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
+    "users": [("role", "TEXT NOT NULL DEFAULT 'operator'")],
+    "outbound_slips": [
+        ("paper_ejected", "INTEGER NOT NULL DEFAULT 0"),
+        ("ejected_at", "TEXT"),
+        ("receipt_id", "TEXT"),
+        ("twist_source", "TEXT"),
+    ],
+}
+
 
 def _connect(path: Path | None = None) -> sqlite3.Connection:
-    conn = sqlite3.connect(path or db_path(), check_same_thread=False)
+    conn = sqlite3.connect(path or db_path(), check_same_thread=False, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -99,9 +135,21 @@ def session(path: Path | None = None) -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _migrate_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in _COLUMN_MIGRATIONS.items():
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if not existing:
+            continue  # 表尚未创建时 _SCHEMA 已按新结构建好
+        for name, decl in columns:
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
 def init_db(path: Path | None = None) -> None:
     with session(path) as conn:
         conn.executescript(_SCHEMA)
+        _migrate_columns(conn)
+        conn.execute(_RECEIPT_INDEX)
 
 
 def utc_now() -> str:

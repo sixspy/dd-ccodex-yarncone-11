@@ -32,9 +32,18 @@
       setTab(name) {
         this.tab = name;
       },
+      onUnauthorized() {
+        // 会话过期/被拒：回到登录页；任何已印批回执都不能顶替当前鉴权
+        this.authed = false;
+        this.user = null;
+      },
     },
     mounted() {
+      window.addEventListener("yc:unauthorized", this.onUnauthorized);
       this.trySession();
+    },
+    beforeUnmount() {
+      window.removeEventListener("yc:unauthorized", this.onUnauthorized);
     },
     template: `
       <div v-if="!authed">
@@ -47,7 +56,7 @@
             <div class="sub">主从分栏 · 染程垂直时间线 · 端口 13611</div>
           </div>
           <div style="display:flex;gap:10px;align-items:center">
-            <span>{{ user && user.display_name }}</span>
+            <span>{{ user && user.display_name }}<small v-if="user && user.role" class="role-tag">{{ user.role }}</small></span>
             <button class="btn btn-ghost" @click="logout">退出</button>
           </div>
         </header>
